@@ -23,7 +23,6 @@ public:
   [[nodiscard]] uint64_t connected_clients() const;
   [[nodiscard]] uint64_t total_connections_received() const;
   [[nodiscard]] uint64_t total_commands_processed() const;
-  [[nodiscard]] uint64_t evicted_keys() const;
   [[nodiscard]] bool aof_last_write_ok() const;
 
 private:
@@ -32,7 +31,6 @@ private:
   std::atomic<uint64_t> connected_clients_{0};
   std::atomic<uint64_t> total_connections_received_{0};
   std::atomic<uint64_t> total_commands_processed_{0};
-  std::atomic<uint64_t> evicted_keys_{0};
   std::atomic<bool> aof_last_write_ok_{true};
 };
 

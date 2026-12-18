@@ -12,9 +12,11 @@ struct Fixture {
   veloxdb::CommandRegistry registry;
   veloxdb::SnapshotStore snapshot;
 
-  Fixture()
-      : storage(config.storage, config.protocol), snapshot(config.persistence.snapshot_path,
-                                                           config.protocol) {
+  Fixture() : Fixture(veloxdb::Config{}) {}
+
+  explicit Fixture(veloxdb::Config cfg)
+      : config(std::move(cfg)), storage(config.storage, config.protocol),
+        snapshot(config.persistence.snapshot_path, config.protocol) {
     veloxdb::register_default_commands(registry);
   }
 
@@ -48,6 +50,37 @@ void register_command_tests(TestSuite& suite) {
     require_eq(f.exec({"MGET", "a", "missing", "b"}),
                std::string("*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n"), "MGET");
     require_eq(f.exec({"DEL", "a", "b"}), std::string(":2\r\n"), "DEL");
+  });
+
+  suite.add("commands MSET is all-or-nothing at max memory", [] {
+    veloxdb::Config config;
+    config.storage.max_memory_bytes = 250;
+    Fixture f(config);
+    require_eq(f.exec({"MSET", "a", "1", "b", "2", "c", "3"}),
+               std::string("-ERR OOM command not allowed when used_memory exceeds maxmemory\r\n"),
+               "MSET over limit");
+    require_eq(f.exec({"DBSIZE"}), std::string(":0\r\n"), "no partial MSET");
+    require_eq(f.exec({"MSET", "a", "1", "a", "2"}), std::string("+OK\r\n"), "MSET duplicate key");
+    require_eq(f.exec({"GET", "a"}), std::string("$1\r\n2\r\n"), "last duplicate wins");
+  });
+
+  suite.add("commands report eviction policy and evictions", [] {
+    veloxdb::Config config;
+    config.storage.shards = 1;
+    config.storage.max_memory_bytes = 2 * 98;
+    config.storage.eviction_policy = veloxdb::EvictionPolicy::AllKeysRandom;
+    Fixture f(config);
+    require_eq(f.exec({"SET", "a", "1"}), std::string("+OK\r\n"), "SET a");
+    require_eq(f.exec({"SET", "b", "1"}), std::string("+OK\r\n"), "SET b");
+    require_eq(f.exec({"INCR", "c"}), std::string(":1\r\n"), "INCR evicts");
+    require_eq(f.exec({"APPEND", "d", "x"}), std::string(":1\r\n"), "APPEND evicts");
+    require_eq(f.exec({"DBSIZE"}), std::string(":2\r\n"), "two keys fit");
+    const std::string info = f.exec({"INFO"});
+    require(info.find("maxmemory_policy:allkeys-random") != std::string::npos, "INFO policy");
+    require(info.find("evicted_keys:2") != std::string::npos, "INFO evicted count");
+    require_eq(f.exec({"CONFIG", "GET", "storage.eviction_policy"}),
+               std::string("*2\r\n$23\r\nstorage.eviction_policy\r\n$14\r\nallkeys-random\r\n"),
+               "CONFIG GET policy");
   });
 
   suite.add("commands INCR DECR APPEND STRLEN", [] {

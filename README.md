@@ -16,6 +16,7 @@ Implemented:
 - Linux epoll networking backend with portable poll fallback, acceptor dispatch, and worker event
   loops.
 - Sharded string key-value storage with TTL, lazy expiration, and active expiration.
+- Max-memory limit with Redis-style eviction policies (`allkeys-lru`, `volatile-ttl`, ...).
 - Append-only file persistence with `always`, `everysec`, and `no` fsync policies.
 - `INFO` metrics, structured stderr logging, config file/env/CLI loading.
 - Deterministic unit tests and internal benchmark executable.
@@ -24,7 +25,6 @@ Not yet production-ready:
 
 - No AUTH, ACLs, TLS, replication, clustering, or background snapshot coordination.
 - Snapshot `SAVE` exists and uses a manifest with AOF offsets, but background snapshotting is planned.
-- `MSET` can partially apply if a later key hits max-memory in the MVP.
 
 ## Build
 
@@ -117,6 +117,17 @@ redis-cli -p 7379 INFO
 `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `SHUTDOWN`.
 
 See [docs/commands.md](docs/commands.md) for compatibility notes.
+
+## Memory Limit and Eviction
+
+```toml
+[storage]
+max_memory = "1gb"
+eviction_policy = "allkeys-lru"   # default: noeviction
+```
+
+With `noeviction`, writes over the limit fail with an OOM error. The other policies evict keys
+to make room. See [docs/architecture.md](docs/architecture.md#eviction).
 
 ## Persistence
 

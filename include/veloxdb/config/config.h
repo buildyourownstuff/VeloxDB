@@ -15,10 +15,25 @@ struct ServerConfig {
   size_t max_clients{10000};
 };
 
+// What a write does when it would exceed max_memory (Redis "maxmemory-policy" names).
+enum class EvictionPolicy {
+  NoEviction,    // fail the write with an OOM error
+  AllKeysLru,    // evict the least recently used key
+  AllKeysRandom, // evict a random key
+  VolatileLru,   // evict the least recently used key that has a TTL
+  VolatileRandom, // evict a random key that has a TTL
+  VolatileTtl,   // evict the key with a TTL that expires soonest
+};
+
 struct StorageConfig {
   size_t shards{64};
   size_t max_memory_bytes{1024ULL * 1024ULL * 1024ULL};
+  EvictionPolicy eviction_policy{EvictionPolicy::NoEviction};
+  // Keys sampled per eviction; more samples approximate true LRU/TTL order more closely.
+  size_t eviction_samples{5};
 };
+
+const char* eviction_policy_name(EvictionPolicy policy);
 
 struct PersistenceConfig {
   bool aof_enabled{true};

@@ -25,13 +25,24 @@ current live keyspace. Deleted keys, overwritten values, expired keys, and histo
 commands such as `INCR` are materialized away into `SET` plus `PEXPIREAT` where needed.
 
 The current implementation is synchronous: it takes an AOF rewrite barrier, writes a temporary file,
-fsyncs it, atomically renames it over the active AOF, and reopens the append descriptor. Normal write
-commands use a shared side of the same barrier so compaction has a clean ordering boundary without
-serializing ordinary multi-worker writes outside rewrite windows.
+fsyncs it, atomically renames it over the active AOF, and reopens the append descriptor. Write
+commands hold the same barrier exclusively while they change memory and append their records, so
+the log order matches the order writes were applied even with several workers writing the same
+keys. Without that, two writers could apply in one order and log in the other, and replay would
+restore a stale value.
+
+## Evictions
+
+When an eviction policy removes keys to make room for a write, the evicted keys are appended as
+`DEL` records before the write's own record (at most 512 keys per `DEL`). Replay therefore rebuilds
+the same keyspace, even with a different memory limit or policy, instead of depending on which
+keys replay-time eviction would pick.
 
 ## Recovery
 
 On startup, VeloxDB replays complete AOF commands. A partially written final command is ignored.
+The AOF and snapshot files are read in 1 MiB chunks, so they can be any size; only a single
+command has to fit within `protocol.max_request_bytes`.
 Malformed complete commands stop recovery and are reported as errors.
 
 Expiration is logged with absolute millisecond timestamps (`PXAT` or `PEXPIREAT`) so a key that

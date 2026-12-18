@@ -68,6 +68,7 @@ add_library(veloxdb_core
   src/metrics/metrics.cpp
   src/net/tcp_server.cpp
   src/persistence/aof.cpp
+  src/persistence/resp_file.cpp
   src/persistence/snapshot.cpp
   src/protocol/resp.cpp
   src/server/server.cpp

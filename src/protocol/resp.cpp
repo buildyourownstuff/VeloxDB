@@ -53,25 +53,34 @@ ParserOptions parser_options_from_config(const ProtocolConfig& config) {
 Parser::Parser(ParserOptions options) : options_(options) {}
 
 Status Parser::append(std::string_view bytes) {
+  const size_t buffered = buffered_bytes();
   if (bytes.size() > options_.max_request_bytes ||
-      buffer_.size() > options_.max_request_bytes - bytes.size()) {
+      buffered > options_.max_request_bytes - bytes.size()) {
     return Status::resource_exhausted("request buffer exceeded limit");
+  }
+  if (head_ != 0) {
+    buffer_.erase(0, head_);
+    head_ = 0;
   }
   buffer_.append(bytes);
   return Status::ok();
 }
 
-size_t Parser::buffered_bytes() const { return buffer_.size(); }
+size_t Parser::buffered_bytes() const { return buffer_.size() - head_; }
 
-void Parser::reset() { buffer_.clear(); }
+void Parser::reset() {
+  buffer_.clear();
+  head_ = 0;
+}
 
 ValueParseResult Parser::next_value() {
   ValueParseResult result;
-  if (buffer_.empty()) {
+  if (head_ >= buffer_.size()) {
     return result;
   }
 
-  InternalResult parsed = is_resp_prefix(buffer_[0]) ? parse_at(0, 0) : parse_inline(0);
+  InternalResult parsed =
+      is_resp_prefix(buffer_[head_]) ? parse_at(head_, 0) : parse_inline(head_);
   if (parsed.status == InternalStatus::NeedMore) {
     return result;
   }
@@ -86,7 +95,7 @@ ValueParseResult Parser::next_value() {
     return result;
   }
   result.status = ParseStatus::Ok;
-  result.raw = buffer_.substr(0, parsed.consumed);
+  result.raw = buffer_.substr(head_, parsed.consumed);
   result.value = std::move(parsed.value);
   discard(parsed.consumed);
   return result;
@@ -199,7 +208,10 @@ Parser::InternalResult Parser::parse_at(size_t pos, size_t depth) const {
       return {InternalStatus::Error, {}, 0, "bulk string exceeded maximum size"};
     }
     const size_t len = static_cast<size_t>(ulen);
-    if (after_line > options_.max_request_bytes || len > options_.max_request_bytes - after_line) {
+    // Bytes from the start of the current request; parsing always starts at head_.
+    const size_t request_offset = after_line - head_;
+    if (request_offset > options_.max_request_bytes ||
+        len > options_.max_request_bytes - request_offset) {
       return {InternalStatus::Error, {}, 0, "bulk string exceeded maximum request size"};
     }
     const size_t end = after_line + len;
@@ -283,11 +295,11 @@ std::optional<size_t> Parser::find_crlf(size_t pos) const {
 }
 
 void Parser::discard(size_t bytes) {
-  if (bytes >= buffer_.size()) {
+  head_ += bytes;
+  if (head_ >= buffer_.size()) {
     buffer_.clear();
-    return;
+    head_ = 0;
   }
-  buffer_.erase(0, bytes);
 }
 
 std::string simple(std::string_view value) {

@@ -1,5 +1,7 @@
 #include "veloxdb/persistence/aof.h"
 
+#include "veloxdb/persistence/resp_file.h"
+
 #include "veloxdb/storage/storage_engine.h"
 #include "veloxdb/util/logger.h"
 #include "veloxdb/util/string.h"
@@ -86,14 +88,6 @@ void sync_parent_dir_best_effort(const std::string& path) {
 
 std::string rewrite_tmp_path(const std::string& path) {
   return path + ".rewrite." + std::to_string(::getpid()) + ".tmp";
-}
-
-std::string read_file(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return {};
-  }
-  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 } // namespace
@@ -322,42 +316,32 @@ Aof::ReplayStats Aof::replay_file(const std::string& path, const ProtocolConfig&
     return stats;
   }
 
-  const std::string content = read_file(path);
-  if (content.empty()) {
+  std::error_code ec;
+  const auto size = static_cast<size_t>(std::filesystem::file_size(path, ec));
+  if (ec) {
+    stats.status = Status::io_error("failed to stat AOF " + path + ": " + ec.message());
     return stats;
   }
-  if (start_offset > content.size()) {
+  if (size == 0) {
+    return stats;
+  }
+  if (start_offset > size) {
     stats.status = Status::protocol_error("AOF replay offset is beyond end of file");
     return stats;
   }
-  if (start_offset == content.size()) {
+  if (start_offset == size) {
     return stats;
   }
 
-  resp::Parser parser(resp::parser_options_from_config(protocol));
-  Status status = parser.append(std::string_view(content).substr(start_offset));
-  if (!status) {
-    stats.status = status;
-    return stats;
+  const RespFileReadResult read = read_resp_commands(path, start_offset, protocol, callback);
+  stats.commands = read.commands;
+  stats.ignored_partial_tail = read.partial_tail;
+  if (!read.status) {
+    stats.status = read.status.code() == Status::Code::ProtocolError
+                       ? Status::protocol_error("AOF replay failed: " + read.status.message())
+                       : read.status;
   }
-
-  for (;;) {
-    resp::CommandParseResult parsed = parser.next_command();
-    if (parsed.status == resp::ParseStatus::NeedMore) {
-      stats.ignored_partial_tail = parser.buffered_bytes() != 0;
-      return stats;
-    }
-    if (parsed.status == resp::ParseStatus::Error) {
-      stats.status = Status::protocol_error("AOF replay failed: " + parsed.error);
-      return stats;
-    }
-    status = callback(parsed.command.args);
-    if (!status) {
-      stats.status = status;
-      return stats;
-    }
-    ++stats.commands;
-  }
+  return stats;
 }
 
 Aof::FsyncPolicy Aof::parse_policy(std::string_view policy) {

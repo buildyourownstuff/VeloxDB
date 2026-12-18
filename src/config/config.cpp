@@ -6,8 +6,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace veloxdb {
@@ -70,6 +73,25 @@ Status set_bytes(size_t& out, std::string_view value, std::string_view name) {
   return Status::ok();
 }
 
+constexpr std::pair<EvictionPolicy, const char*> kEvictionPolicyNames[] = {
+    {EvictionPolicy::NoEviction, "noeviction"},
+    {EvictionPolicy::AllKeysLru, "allkeys-lru"},
+    {EvictionPolicy::AllKeysRandom, "allkeys-random"},
+    {EvictionPolicy::VolatileLru, "volatile-lru"},
+    {EvictionPolicy::VolatileRandom, "volatile-random"},
+    {EvictionPolicy::VolatileTtl, "volatile-ttl"},
+};
+
+std::optional<EvictionPolicy> parse_eviction_policy(std::string_view value) {
+  const std::string lowered = util::to_lower_ascii(value);
+  for (const auto& [policy, name] : kEvictionPolicyNames) {
+    if (lowered == name) {
+      return policy;
+    }
+  }
+  return std::nullopt;
+}
+
 std::vector<std::string> args_to_vector(int argc, char** argv) {
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc));
@@ -87,6 +109,8 @@ Status apply_cli_pair(Config& config, std::string_view name, const std::string& 
       {"max-clients", "server.max_clients"},
       {"storage-shards", "storage.shards"},
       {"max-memory", "storage.max_memory"},
+      {"eviction-policy", "storage.eviction_policy"},
+      {"eviction-samples", "storage.eviction_samples"},
       {"aof-enabled", "persistence.aof_enabled"},
       {"aof-path", "persistence.aof_path"},
       {"fsync-policy", "persistence.fsync_policy"},
@@ -111,6 +135,15 @@ Status apply_cli_pair(Config& config, std::string_view name, const std::string& 
 }
 
 } // namespace
+
+const char* eviction_policy_name(EvictionPolicy policy) {
+  for (const auto& [candidate, name] : kEvictionPolicyNames) {
+    if (candidate == policy) {
+      return name;
+    }
+  }
+  return "noeviction";
+}
 
 ConfigLoadResult ConfigLoader::load(int argc, char** argv) {
   ConfigLoadResult result;
@@ -205,7 +238,10 @@ Options:
   --workers <n>                         Worker event loops
   --max-clients <n>                     Connection limit
   --storage-shards <n>                  Storage shard count
-  --max-memory <bytes|kb|mb|gb>         No-eviction write limit
+  --max-memory <bytes|kb|mb|gb>         Memory limit for stored keys (0 = unlimited)
+  --eviction-policy <policy>            noeviction, allkeys-lru, allkeys-random,
+                                        volatile-lru, volatile-random, volatile-ttl
+  --eviction-samples <n>                Keys sampled per eviction (default 5)
   --aof-enabled <true|false>            Enable append-only persistence
   --aof-path <path>                     AOF path
   --fsync-policy <always|everysec|no>   AOF fsync policy
@@ -269,6 +305,8 @@ Status ConfigLoader::apply_env(Config& config) {
       {"VELOXDB_MAX_CLIENTS", "server.max_clients"},
       {"VELOXDB_STORAGE_SHARDS", "storage.shards"},
       {"VELOXDB_MAX_MEMORY", "storage.max_memory"},
+      {"VELOXDB_EVICTION_POLICY", "storage.eviction_policy"},
+      {"VELOXDB_EVICTION_SAMPLES", "storage.eviction_samples"},
       {"VELOXDB_AOF_ENABLED", "persistence.aof_enabled"},
       {"VELOXDB_AOF_PATH", "persistence.aof_path"},
       {"VELOXDB_FSYNC_POLICY", "persistence.fsync_policy"},
@@ -317,6 +355,23 @@ Status ConfigLoader::apply_kv(Config& config, const std::string& key, const std:
   }
   if (key == "storage.max_memory_bytes") {
     return set_size(config.storage.max_memory_bytes, clean_value, key);
+  }
+  if (key == "storage.eviction_policy") {
+    const auto policy = parse_eviction_policy(clean_value);
+    if (!policy.has_value()) {
+      return Status::invalid_argument(
+          "eviction policy must be noeviction, allkeys-lru, allkeys-random, volatile-lru, "
+          "volatile-random, or volatile-ttl");
+    }
+    config.storage.eviction_policy = *policy;
+    return Status::ok();
+  }
+  if (key == "storage.eviction_samples") {
+    const Status status = set_size(config.storage.eviction_samples, clean_value, key);
+    if (status && config.storage.eviction_samples == 0) {
+      return Status::invalid_argument("storage.eviction_samples must be at least 1");
+    }
+    return status;
   }
   if (key == "persistence.aof_enabled") {
     return set_bool(config.persistence.aof_enabled, clean_value, key);

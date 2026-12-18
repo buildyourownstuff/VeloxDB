@@ -77,6 +77,9 @@ private:
 
   ParserOptions options_;
   std::string buffer_;
+  // Start of unparsed bytes in buffer_. Consumed bytes are dropped on the next append rather
+  // than after every command, so draining N pipelined commands costs O(buffer), not O(N*buffer).
+  size_t head_{0};
 };
 
 std::string simple(std::string_view value);

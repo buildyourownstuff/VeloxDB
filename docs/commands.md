@@ -16,7 +16,7 @@ but it does not try to expose the whole Redis surface in the MVP.
 | DEL | Done | Multi-key |
 | EXISTS | Done | Multi-key |
 | MGET | Done | String values only |
-| MSET | Partial | Sequential apply; rollback on max-memory failure is planned |
+| MSET | Done | All keys or none; repeated keys take the last value |
 | INCR | Done | 64-bit signed integer semantics |
 | DECR | Done | 64-bit signed integer semantics |
 | APPEND | Done | Clears prior TTL like Redis string writes |
