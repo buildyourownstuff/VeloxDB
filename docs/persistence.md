@@ -32,6 +32,8 @@ serializing ordinary multi-worker writes outside rewrite windows.
 ## Recovery
 
 On startup, VeloxDB replays complete AOF commands. A partially written final command is ignored.
+The AOF and snapshot files are read in 1 MiB chunks, so they can be any size; only a single
+command has to fit within `protocol.max_request_bytes`.
 Malformed complete commands stop recovery and are reported as errors.
 
 Expiration is logged with absolute millisecond timestamps (`PXAT` or `PEXPIREAT`) so a key that

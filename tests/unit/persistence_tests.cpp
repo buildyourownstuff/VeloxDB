@@ -193,6 +193,74 @@ void register_persistence_tests(TestSuite& suite) {
     std::filesystem::remove(config.persistence.aof_path);
   });
 
+  suite.add("AOF far larger than the request limit replays", [] {
+    veloxdb::Config config;
+    config.persistence.aof_path = temp_path("large_replay");
+    config.protocol.max_request_bytes = 4096;
+    {
+      std::ofstream out(config.persistence.aof_path, std::ios::binary | std::ios::trunc);
+      for (int i = 0; i < 5000; ++i) {
+        out << veloxdb::resp::encode_command(
+            std::vector<std::string>{"SET", "key:" + std::to_string(i), std::string(100, 'v')});
+      }
+    }
+    require(std::filesystem::file_size(config.persistence.aof_path) > 100 * 4096,
+            "AOF should exceed the request limit many times over");
+
+    veloxdb::StorageEngine storage(config.storage, config.protocol);
+    require(replay_into(config.persistence.aof_path, storage, config), "replay large AOF");
+    require_eq(storage.dbsize(), size_t{5000}, "every command replayed");
+
+    // Resuming from an offset in the middle of the file still works.
+    const std::string first = veloxdb::resp::encode_command(
+        std::vector<std::string>{"SET", "key:0", std::string(100, 'v')});
+    veloxdb::StorageEngine tail(config.storage, config.protocol);
+    require(replay_into(config.persistence.aof_path, tail, config, first.size()), "replay tail");
+    require_eq(tail.dbsize(), size_t{4999}, "tail replayed from offset");
+    std::filesystem::remove(config.persistence.aof_path);
+  });
+
+  suite.add("AOF command larger than the request limit is rejected", [] {
+    veloxdb::Config config;
+    config.persistence.aof_path = temp_path("oversized_command");
+    config.protocol.max_request_bytes = 1024;
+    {
+      std::ofstream out(config.persistence.aof_path, std::ios::binary | std::ios::trunc);
+      out << veloxdb::resp::encode_command(std::vector<std::string>{"SET", "ok", "1"});
+      out << veloxdb::resp::encode_command(
+          std::vector<std::string>{"SET", "big", std::string(2048, 'x')});
+    }
+    veloxdb::StorageEngine storage(config.storage, config.protocol);
+    require(!replay_into(config.persistence.aof_path, storage, config),
+            "oversized command must fail replay");
+    std::filesystem::remove(config.persistence.aof_path);
+  });
+
+  suite.add("snapshot far larger than the request limit loads", [] {
+    veloxdb::Config config;
+    config.persistence.snapshot_path = temp_path("large_snapshot");
+    config.persistence.manifest_path = temp_path("large_snapshot_manifest");
+    config.protocol.max_request_bytes = 4096;
+    veloxdb::StorageEngine source(config.storage, config.protocol);
+    for (int i = 0; i < 3000; ++i) {
+      (void)source.set("key:" + std::to_string(i), std::string(100, 'v'),
+                       i % 2 == 0 ? std::optional<std::chrono::milliseconds>(std::chrono::hours(1))
+                                  : std::nullopt);
+    }
+    veloxdb::SnapshotStore store(config.persistence.snapshot_path, config.protocol,
+                                 config.persistence.manifest_path);
+    require(store.save(source), "save snapshot");
+    require(std::filesystem::file_size(config.persistence.snapshot_path) > 50 * 4096,
+            "snapshot should exceed the request limit many times over");
+
+    veloxdb::StorageEngine loaded(config.storage, config.protocol);
+    require(store.load(loaded), "load large snapshot");
+    require_eq(loaded.dbsize(), size_t{3000}, "every key loaded");
+    require_eq(loaded.expires_count(), size_t{1500}, "TTLs loaded");
+    std::filesystem::remove(config.persistence.snapshot_path);
+    std::filesystem::remove(config.persistence.manifest_path);
+  });
+
   suite.add("snapshot manifest resumes AOF from checkpoint offset", [] {
     veloxdb::Config config;
     config.persistence.aof_path = temp_path("manifest_resume");
