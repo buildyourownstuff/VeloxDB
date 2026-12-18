@@ -4,10 +4,12 @@
 #include "veloxdb/persistence/aof.h"
 #include "veloxdb/persistence/snapshot.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -190,6 +192,61 @@ void register_persistence_tests(TestSuite& suite) {
     veloxdb::StorageEngine recovered(config.storage, config.protocol);
     require(replay_into(config.persistence.aof_path, recovered, config), "replay compacted command aof");
     require_eq(*recovered.get("counter"), std::string("1"), "counter recovered once");
+    std::filesystem::remove(config.persistence.aof_path);
+  });
+
+  suite.add("AOF replay matches live keyspace after concurrent writers", [] {
+    veloxdb::Config config;
+    config.persistence.aof_path = temp_path("concurrent_order");
+    config.persistence.fsync_policy = "no";
+    config.storage.shards = 4;
+
+    veloxdb::StorageEngine storage(config.storage, config.protocol);
+    veloxdb::Metrics metrics;
+    veloxdb::CommandRegistry registry;
+    veloxdb::register_default_commands(registry);
+    veloxdb::SnapshotStore snapshot(config.persistence.snapshot_path, config.protocol);
+    veloxdb::Aof aof(config.persistence, config.protocol);
+    require(aof.open(), "open aof");
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        veloxdb::CommandContext ctx{storage, metrics, config, &aof, &snapshot, {}, false};
+        for (int i = 0; i < 3000; ++i) {
+          // Few keys, so writers keep racing on the same keys.
+          const std::string key = "k" + std::to_string((i * 7 + t) % 200);
+          const std::string value = std::to_string(t) + ":" + std::to_string(i);
+          const std::string other = "k" + std::to_string((i * 3 + t) % 200);
+          std::vector<std::string_view> args;
+          if (i % 5 == 0) {
+            args = {"MSET", key, value, other, value};
+          } else if (i % 7 == 0) {
+            args = {"DEL", key};
+          } else {
+            args = {"SET", key, value};
+          }
+          (void)registry.execute(ctx, args);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    aof.close();
+
+    auto sorted = [](std::vector<veloxdb::StorageEngine::SnapshotEntry> entries) {
+      std::vector<std::pair<std::string, std::string>> out;
+      for (auto& entry : entries) {
+        out.emplace_back(std::move(entry.key), std::move(entry.value));
+      }
+      std::sort(out.begin(), out.end());
+      return out;
+    };
+    veloxdb::StorageEngine recovered(config.storage, config.protocol);
+    require(replay_into(config.persistence.aof_path, recovered, config), "replay");
+    require(sorted(recovered.snapshot()) == sorted(storage.snapshot()),
+            "replayed keys and values must equal the live keyspace");
     std::filesystem::remove(config.persistence.aof_path);
   });
 

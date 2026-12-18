@@ -25,9 +25,11 @@ current live keyspace. Deleted keys, overwritten values, expired keys, and histo
 commands such as `INCR` are materialized away into `SET` plus `PEXPIREAT` where needed.
 
 The current implementation is synchronous: it takes an AOF rewrite barrier, writes a temporary file,
-fsyncs it, atomically renames it over the active AOF, and reopens the append descriptor. Normal write
-commands use a shared side of the same barrier so compaction has a clean ordering boundary without
-serializing ordinary multi-worker writes outside rewrite windows.
+fsyncs it, atomically renames it over the active AOF, and reopens the append descriptor. Write
+commands hold the same barrier exclusively while they change memory and append their records, so
+the log order matches the order writes were applied even with several workers writing the same
+keys. Without that, two writers could apply in one order and log in the other, and replay would
+restore a stale value.
 
 ## Recovery
 

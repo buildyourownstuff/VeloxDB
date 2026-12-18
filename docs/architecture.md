@@ -61,8 +61,10 @@ to avoid relative-TTL drift on restart.
 
 `BGREWRITEAOF` compacts the AOF by materializing the current live keyspace into a temporary RESP
 stream, fsyncing it, atomically replacing the active file, and reopening the append descriptor.
-Write commands hold a shared rewrite barrier while they mutate memory and append to AOF; compaction
-takes the exclusive side so replay order remains correct for non-idempotent commands such as `INCR`.
+When the AOF is enabled, each write command holds the AOF write barrier exclusively while it
+mutates memory and appends its records, so the AOF order always matches the order writes were
+applied. Compaction takes the same barrier, so replay order also stays correct for
+non-idempotent commands such as `INCR`. Reads never take it.
 
 `SAVE` writes a RESP-command snapshot through a temporary file and atomic rename. When AOF is
 enabled, it records a manifest containing the AOF byte offset covered by the snapshot. Startup loads

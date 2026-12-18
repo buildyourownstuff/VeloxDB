@@ -31,6 +31,9 @@ public:
 
   using ReplayCallback = std::function<Status(const std::vector<std::string>&)>;
 
+  // Held by a write command while it changes memory and appends its AOF records. It is
+  // exclusive, so the AOF order always matches the order writes were applied; otherwise two
+  // writers could apply in one order and log in the other, and replay would diverge.
   class MutationGuard {
   public:
     MutationGuard() = default;
@@ -39,7 +42,7 @@ public:
     friend class Aof;
     explicit MutationGuard(std::shared_mutex& mu);
 
-    std::shared_lock<std::shared_mutex> lock_;
+    std::unique_lock<std::shared_mutex> lock_;
   };
 
   class CheckpointGuard {
