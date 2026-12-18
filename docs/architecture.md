@@ -41,14 +41,35 @@ commands explicitly.
 - version counter
 - last access timestamp
 
-The MVP uses approximate memory accounting and a safe no-eviction policy: writes fail when
-`storage.max_memory` would be exceeded.
+Memory accounting is approximate: each key counts its key and value bytes plus a fixed overhead.
 
 `GET` holds the shard lock in shared mode and refreshes the key's access time atomically, so
 readers of the same shard do not block each other.
 
 `MSET` locks every shard it touches in shard order, checks sizes and memory for all keys, and
 then writes all of them or none.
+
+## Eviction
+
+`storage.eviction_policy` decides what a write does when it would exceed `storage.max_memory`.
+The default, `noeviction`, fails the write with an OOM error. The other policies use Redis's
+names and make room by evicting keys first:
+
+| Policy | Evicts |
+| --- | --- |
+| `allkeys-lru` | the least recently used key |
+| `allkeys-random` | a random key |
+| `volatile-lru` | the least recently used key that has a TTL |
+| `volatile-random` | a random key that has a TTL |
+| `volatile-ttl` | the key with a TTL that expires soonest |
+
+Eviction is approximate, like Redis: it starts at a random shard, samples
+`storage.eviction_samples` keys there (default 5) and evicts the best candidate. LRU and TTL
+policies check every key of a shard that holds 128 keys or fewer. A writer evicts
+from its own locked shards directly and only try-locks other shards, so eviction never waits on
+another lock. It never evicts the keys the write itself is setting. If no eligible key can be
+found, for example under a `volatile-*` policy with no TTL keys, the write fails with OOM.
+Evictions are counted in `INFO` as `evicted_keys`.
 
 ## Expiration
 
@@ -69,8 +90,8 @@ to avoid relative-TTL drift on restart.
 stream, fsyncing it, atomically replacing the active file, and reopening the append descriptor.
 When the AOF is enabled, each write command holds the AOF write barrier exclusively while it
 mutates memory and appends its records, so the AOF order always matches the order writes were
-applied. Compaction takes the same barrier, so replay order also stays correct for
-non-idempotent commands such as `INCR`. Reads never take it.
+applied, including the `DEL` records for evicted keys. Compaction takes the same barrier, so
+replay order also stays correct for non-idempotent commands such as `INCR`. Reads never take it.
 
 `SAVE` writes a RESP-command snapshot through a temporary file and atomic rename. When AOF is
 enabled, it records a manifest containing the AOF byte offset covered by the snapshot. Startup loads

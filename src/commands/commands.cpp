@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -74,6 +75,31 @@ CommandResult persist_or_ok(CommandContext& ctx, const std::vector<std::string>&
   }
   ctx.metrics.aof_write_succeeded();
   return result;
+}
+
+// Most keys per logged DEL. Also kept under protocol.max_array_elements so AOF replay accepts
+// every record.
+constexpr size_t kEvictionDelBatch = 512;
+
+// Keys a write evicted are logged as DEL before the write itself, so AOF replay rebuilds the same
+// keyspace instead of depending on which keys replay-time eviction would choose.
+Status persist_evictions(CommandContext& ctx, const std::vector<std::string>& evicted) {
+  const size_t array_limit = ctx.config.protocol.max_array_elements;
+  const size_t batch = array_limit > 1 ? std::min(kEvictionDelBatch, array_limit - 1) : 1;
+  for (size_t begin = 0; begin < evicted.size(); begin += batch) {
+    const size_t end = std::min(evicted.size(), begin + batch);
+    std::vector<std::string> args;
+    args.reserve(end - begin + 1);
+    args.emplace_back("DEL");
+    args.insert(args.end(), evicted.begin() + static_cast<std::ptrdiff_t>(begin),
+                evicted.begin() + static_cast<std::ptrdiff_t>(end));
+    const Status status = persist(ctx, args);
+    if (!status) {
+      ctx.metrics.aof_write_failed();
+      return status;
+    }
+  }
+  return Status::ok();
 }
 
 std::optional<int64_t> parse_i64_arg(std::string_view arg) { return util::parse_i64(arg); }
@@ -186,6 +212,9 @@ CommandResult set(CommandContext& ctx, const std::vector<std::string_view>& args
 
   auto guard = mutation_guard(ctx);
   auto result = ctx.storage.set(std::string(args[1]), std::string(args[2]), ttl, condition);
+  if (const Status status = persist_evictions(ctx, result.evicted); !status) {
+    return err("persistence append failed: " + status.message());
+  }
   if (result.code == StorageEngine::WriteCode::NotSet) {
     return {resp::null_bulk(), false};
   }
@@ -245,6 +274,9 @@ CommandResult mset(CommandContext& ctx, const std::vector<std::string_view>& arg
   }
   auto guard = mutation_guard(ctx);
   const auto result = ctx.storage.mset(pairs);
+  if (const Status status = persist_evictions(ctx, result.evicted); !status) {
+    return err("persistence append failed: " + status.message());
+  }
   if (result.code != StorageEngine::WriteCode::Ok) {
     return err(storage_write_error(result.code));
   }
@@ -257,6 +289,9 @@ CommandResult incr_decr(CommandContext& ctx, const std::vector<std::string_view>
   }
   auto guard = mutation_guard(ctx);
   const auto result = ctx.storage.incr_by(args[1], delta);
+  if (const Status status = persist_evictions(ctx, result.evicted); !status) {
+    return err("persistence append failed: " + status.message());
+  }
   if (result.code != StorageEngine::WriteCode::Ok) {
     return err(storage_write_error(result.code));
   }
@@ -269,6 +304,9 @@ CommandResult append(CommandContext& ctx, const std::vector<std::string_view>& a
   }
   auto guard = mutation_guard(ctx);
   const auto result = ctx.storage.append(args[1], args[2]);
+  if (const Status status = persist_evictions(ctx, result.evicted); !status) {
+    return err("persistence append failed: " + status.message());
+  }
   if (result.code != StorageEngine::WriteCode::Ok) {
     return err(storage_write_error(result.code));
   }
@@ -385,13 +423,15 @@ CommandResult info(CommandContext& ctx, const std::vector<std::string_view>& arg
   out << "connected_clients:" << ctx.metrics.connected_clients() << "\r\n\r\n";
 
   out << "# Memory\r\n";
-  out << "used_memory_estimate:" << ctx.storage.used_memory_estimate() << "\r\n\r\n";
+  out << "used_memory_estimate:" << ctx.storage.used_memory_estimate() << "\r\n";
+  out << "maxmemory:" << ctx.storage.max_memory_bytes() << "\r\n";
+  out << "maxmemory_policy:" << eviction_policy_name(ctx.storage.eviction_policy()) << "\r\n\r\n";
 
   out << "# Stats\r\n";
   out << "total_commands_processed:" << ctx.metrics.total_commands_processed() << "\r\n";
   out << "total_connections_received:" << ctx.metrics.total_connections_received() << "\r\n";
   out << "expired_keys:" << ctx.storage.expired_keys() << "\r\n";
-  out << "evicted_keys:" << ctx.metrics.evicted_keys() << "\r\n\r\n";
+  out << "evicted_keys:" << ctx.storage.evicted_keys() << "\r\n\r\n";
 
   out << "# Keyspace\r\n";
   out << "db0:keys=" << ctx.storage.dbsize() << ",expires=" << ctx.storage.expires_count()
@@ -424,6 +464,8 @@ std::vector<std::pair<std::string, std::string>> config_values(CommandContext& c
       {"server.max_clients", std::to_string(ctx.config.server.max_clients)},
       {"storage.shards", std::to_string(ctx.config.storage.shards)},
       {"storage.max_memory", std::to_string(ctx.config.storage.max_memory_bytes)},
+      {"storage.eviction_policy", eviction_policy_name(ctx.config.storage.eviction_policy)},
+      {"storage.eviction_samples", std::to_string(ctx.config.storage.eviction_samples)},
       {"persistence.aof_enabled", ctx.config.persistence.aof_enabled ? "yes" : "no"},
       {"persistence.aof_path", ctx.config.persistence.aof_path},
       {"persistence.fsync_policy", ctx.config.persistence.fsync_policy},

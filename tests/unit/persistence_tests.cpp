@@ -195,6 +195,53 @@ void register_persistence_tests(TestSuite& suite) {
     std::filesystem::remove(config.persistence.aof_path);
   });
 
+  suite.add("evicted keys are logged as DEL and stay gone after replay", [] {
+    veloxdb::Config config;
+    config.persistence.aof_path = temp_path("eviction_del");
+    config.persistence.fsync_policy = "always";
+    config.storage.shards = 1;
+    config.storage.max_memory_bytes = 3 * 98;
+    config.storage.eviction_policy = veloxdb::EvictionPolicy::AllKeysLru;
+    config.storage.eviction_samples = 64;
+
+    veloxdb::StorageEngine storage(config.storage, config.protocol);
+    veloxdb::Metrics metrics;
+    veloxdb::CommandRegistry registry;
+    veloxdb::register_default_commands(registry);
+    veloxdb::SnapshotStore snapshot(config.persistence.snapshot_path, config.protocol);
+    veloxdb::Aof aof(config.persistence, config.protocol);
+    require(aof.open(), "open aof");
+    veloxdb::CommandContext ctx{storage, metrics, config, &aof, &snapshot, {}, false};
+    auto exec = [&](std::initializer_list<std::string_view> args) {
+      std::vector<std::string_view> vec(args);
+      return registry.execute(ctx, vec).response;
+    };
+
+    for (std::string_view key : {"a", "b", "c"}) {
+      require_eq(exec({"SET", key, "1"}), std::string("+OK\r\n"), "fill");
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    require_eq(exec({"SET", "d", "1"}), std::string("+OK\r\n"), "SET evicts");
+    require(!storage.get("a").has_value(), "a evicted live");
+    aof.close();
+
+    const std::string log = read_file(config.persistence.aof_path);
+    const auto del_at = log.find("*2\r\n$3\r\nDEL\r\n$1\r\na\r\n");
+    require(del_at != std::string::npos, "DEL a logged");
+    require(del_at < log.find("$1\r\nd\r\n"), "DEL logged before the evicting SET");
+
+    // Replay without a memory limit: the keyspace must match because of the DEL, not because
+    // replay happens to evict the same key.
+    veloxdb::Config unlimited = config;
+    unlimited.storage.max_memory_bytes = 0;
+    unlimited.storage.eviction_policy = veloxdb::EvictionPolicy::NoEviction;
+    veloxdb::StorageEngine recovered(unlimited.storage, unlimited.protocol);
+    require(replay_into(config.persistence.aof_path, recovered, unlimited), "replay");
+    require_eq(recovered.dbsize(), size_t{3}, "three keys recovered");
+    require(!recovered.get("a").has_value(), "evicted key stays gone");
+    std::filesystem::remove(config.persistence.aof_path);
+  });
+
   suite.add("AOF replay matches live keyspace after concurrent writers", [] {
     veloxdb::Config config;
     config.persistence.aof_path = temp_path("concurrent_order");
@@ -245,6 +292,66 @@ void register_persistence_tests(TestSuite& suite) {
     };
     veloxdb::StorageEngine recovered(config.storage, config.protocol);
     require(replay_into(config.persistence.aof_path, recovered, config), "replay");
+    require(sorted(recovered.snapshot()) == sorted(storage.snapshot()),
+            "replayed keys and values must equal the live keyspace");
+    std::filesystem::remove(config.persistence.aof_path);
+  });
+
+  suite.add("AOF replay matches live keyspace after concurrent evicting writers", [] {
+    veloxdb::Config config;
+    config.persistence.aof_path = temp_path("concurrent_order");
+    config.persistence.fsync_policy = "no";
+    config.storage.shards = 4;
+    config.storage.max_memory_bytes = 16 * 1024;
+    config.storage.eviction_policy = veloxdb::EvictionPolicy::AllKeysLru;
+
+    veloxdb::StorageEngine storage(config.storage, config.protocol);
+    veloxdb::Metrics metrics;
+    veloxdb::CommandRegistry registry;
+    veloxdb::register_default_commands(registry);
+    veloxdb::SnapshotStore snapshot(config.persistence.snapshot_path, config.protocol);
+    veloxdb::Aof aof(config.persistence, config.protocol);
+    require(aof.open(), "open aof");
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        veloxdb::CommandContext ctx{storage, metrics, config, &aof, &snapshot, {}, false};
+        for (int i = 0; i < 3000; ++i) {
+          // Few keys, so writers keep racing on the same keys and evicting each other's.
+          const std::string key = "k" + std::to_string((i * 7 + t) % 200);
+          const std::string value = std::to_string(t) + ":" + std::to_string(i);
+          std::vector<std::string_view> args;
+          if (i % 5 == 0) {
+            const std::string other = "k" + std::to_string((i * 3 + t) % 200);
+            args = {"MSET", key, value, other, value};
+            (void)registry.execute(ctx, args);
+          } else {
+            args = {"SET", key, value};
+            (void)registry.execute(ctx, args);
+          }
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    aof.close();
+
+    auto sorted = [](std::vector<veloxdb::StorageEngine::SnapshotEntry> entries) {
+      std::vector<std::pair<std::string, std::string>> out;
+      for (auto& entry : entries) {
+        out.emplace_back(std::move(entry.key), std::move(entry.value));
+      }
+      std::sort(out.begin(), out.end());
+      return out;
+    };
+    veloxdb::Config unlimited = config;
+    unlimited.storage.max_memory_bytes = 0;
+    unlimited.storage.eviction_policy = veloxdb::EvictionPolicy::NoEviction;
+    veloxdb::StorageEngine recovered(unlimited.storage, unlimited.protocol);
+    require(replay_into(config.persistence.aof_path, recovered, unlimited), "replay");
+    require(storage.evicted_keys() > 0, "evictions happened");
     require(sorted(recovered.snapshot()) == sorted(storage.snapshot()),
             "replayed keys and values must equal the live keyspace");
     std::filesystem::remove(config.persistence.aof_path);

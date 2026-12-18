@@ -6,7 +6,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -14,6 +16,31 @@ namespace veloxdb {
 namespace {
 
 constexpr size_t kEntryOverhead = 96;
+// Full passes over the shards that find nothing to evict before a write gives up with OOM.
+constexpr size_t kMaxEvictionMisses = 3;
+// Entries scanned when random bucket probes find no eligible key (sparse table, or few keys
+// with a TTL under a volatile-* policy). Keeps the worst case bounded.
+constexpr size_t kMaxEvictionFallbackScan = 1024;
+// Shards this small are scanned in full, so eviction picks exactly the best candidate instead of
+// risking repeated samples of the same few keys.
+constexpr size_t kExactEvictionScanKeys = 128;
+
+uint64_t next_random() {
+  thread_local uint64_t state = [] {
+    std::random_device device;
+    return (static_cast<uint64_t>(device()) << 32U) ^ device() ^ 0x9E3779B97F4A7C15ULL;
+  }();
+  // xorshift64*
+  state ^= state >> 12U;
+  state ^= state << 25U;
+  state ^= state >> 27U;
+  return state * 2685821657736338717ULL;
+}
+
+bool volatile_policy(EvictionPolicy policy) {
+  return policy == EvictionPolicy::VolatileLru || policy == EvictionPolicy::VolatileRandom ||
+         policy == EvictionPolicy::VolatileTtl;
+}
 
 std::optional<int64_t> parse_integer_value(std::string_view value) {
   if (value.empty()) {
@@ -63,10 +90,10 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
                                               std::optional<std::chrono::milliseconds> ttl,
                                               SetCondition condition) {
   if (!key_valid(key)) {
-    return {WriteCode::KeyTooLarge, 0};
+    return {WriteCode::KeyTooLarge, 0, {}};
   }
   if (!value_valid(value)) {
-    return {WriteCode::ValueTooLarge, 0};
+    return {WriteCode::ValueTooLarge, 0, {}};
   }
 
   Shard& selected = shard(key);
@@ -77,13 +104,17 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
   auto it = selected.map.find(key);
   const bool exists = it != selected.map.end();
   if ((condition == SetCondition::NX && exists) || (condition == SetCondition::XX && !exists)) {
-    return {WriteCode::NotSet, 0};
+    return {WriteCode::NotSet, 0, {}};
   }
 
   const size_t old_memory = exists ? entry_memory(it->first, it->second.value) : 0;
   const size_t new_memory = entry_memory(key, value);
-  if (new_memory > old_memory && !reserve_memory(new_memory - old_memory)) {
-    return {WriteCode::NoMemory, 0};
+  std::vector<std::string> evicted;
+  Shard* const held[] = {&selected};
+  const std::string_view protected_keys[] = {key};
+  if (new_memory > old_memory &&
+      !reserve_memory(new_memory - old_memory, {held, protected_keys}, evicted)) {
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   try {
@@ -104,23 +135,23 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
     if (new_memory > old_memory) {
       release_memory(new_memory - old_memory);
     }
-    return {WriteCode::NoMemory, 0};
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   if (old_memory > new_memory) {
     release_memory(old_memory - new_memory);
   }
-  return {WriteCode::Ok, 0};
+  return {WriteCode::Ok, 0, std::move(evicted)};
 }
 
 StorageEngine::WriteResult
 StorageEngine::mset(const std::vector<std::pair<std::string_view, std::string_view>>& pairs) {
   for (const auto& [key, value] : pairs) {
     if (!key_valid(key)) {
-      return {WriteCode::KeyTooLarge, 0};
+      return {WriteCode::KeyTooLarge, 0, {}};
     }
     if (!value_valid(value)) {
-      return {WriteCode::ValueTooLarge, 0};
+      return {WriteCode::ValueTooLarge, 0, {}};
     }
   }
 
@@ -183,8 +214,21 @@ StorageEngine::mset(const std::vector<std::pair<std::string_view, std::string_vi
     new_total += entry_memory(write.key, write.value);
   }
 
-  if (new_total > old_total && !reserve_memory(new_total - old_total)) {
-    return {WriteCode::NoMemory, 0};
+  std::vector<std::string> evicted;
+  if (new_total > old_total && !try_reserve_memory(new_total - old_total)) {
+    std::vector<Shard*> held;
+    std::vector<std::string_view> protected_keys;
+    held.reserve(locks.size());
+    protected_keys.reserve(writes.size());
+    for (size_t i = 0; i < writes.size(); ++i) {
+      if (i == 0 || writes[i].shard_id != writes[i - 1].shard_id) {
+        held.push_back(shards_[writes[i].shard_id].get());
+      }
+      protected_keys.push_back(writes[i].key);
+    }
+    if (!reserve_memory(new_total - old_total, {held, protected_keys}, evicted)) {
+      return {WriteCode::NoMemory, 0, std::move(evicted)};
+    }
   }
 
   // Memory is reserved; from here only an allocation failure can stop part-way. If it does, the
@@ -216,13 +260,13 @@ StorageEngine::mset(const std::vector<std::pair<std::string_view, std::string_vi
       used_memory_.fetch_add(static_cast<size_t>(applied_delta - reserved),
                              std::memory_order_relaxed);
     }
-    return {WriteCode::NoMemory, 0};
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   if (old_total > new_total) {
     release_memory(old_total - new_total);
   }
-  return {WriteCode::Ok, 0};
+  return {WriteCode::Ok, 0, std::move(evicted)};
 }
 
 std::optional<std::string> StorageEngine::get(std::string_view key) {
@@ -293,7 +337,7 @@ StorageEngine::mget(const std::vector<std::string_view>& keys) {
 
 StorageEngine::WriteResult StorageEngine::incr_by(std::string_view key, int64_t delta) {
   if (!key_valid(key)) {
-    return {WriteCode::KeyTooLarge, 0};
+    return {WriteCode::KeyTooLarge, 0, {}};
   }
 
   Shard& selected = shard(key);
@@ -310,26 +354,30 @@ StorageEngine::WriteResult StorageEngine::incr_by(std::string_view key, int64_t 
   if (it != selected.map.end()) {
     const auto parsed = parse_integer_value(it->second.value);
     if (!parsed.has_value()) {
-      return {WriteCode::InvalidInteger, 0};
+      return {WriteCode::InvalidInteger, 0, {}};
     }
     current = *parsed;
   }
 
   if ((delta > 0 && current > std::numeric_limits<int64_t>::max() - delta) ||
       (delta < 0 && current < std::numeric_limits<int64_t>::min() - delta)) {
-    return {WriteCode::Overflow, 0};
+    return {WriteCode::Overflow, 0, {}};
   }
 
   const int64_t next = current + delta;
   std::string next_value = std::to_string(next);
   if (!value_valid(next_value)) {
-    return {WriteCode::ValueTooLarge, 0};
+    return {WriteCode::ValueTooLarge, 0, {}};
   }
 
   const size_t old_memory = it == selected.map.end() ? 0 : entry_memory(it->first, it->second.value);
   const size_t new_memory = entry_memory(key, next_value);
-  if (new_memory > old_memory && !reserve_memory(new_memory - old_memory)) {
-    return {WriteCode::NoMemory, 0};
+  std::vector<std::string> evicted;
+  Shard* const held[] = {&selected};
+  const std::string_view protected_keys[] = {key};
+  if (new_memory > old_memory &&
+      !reserve_memory(new_memory - old_memory, {held, protected_keys}, evicted)) {
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   try {
@@ -351,18 +399,18 @@ StorageEngine::WriteResult StorageEngine::incr_by(std::string_view key, int64_t 
     if (new_memory > old_memory) {
       release_memory(new_memory - old_memory);
     }
-    return {WriteCode::NoMemory, 0};
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   if (old_memory > new_memory) {
     release_memory(old_memory - new_memory);
   }
-  return {WriteCode::Ok, next};
+  return {WriteCode::Ok, next, std::move(evicted)};
 }
 
 StorageEngine::WriteResult StorageEngine::append(std::string_view key, std::string_view suffix) {
   if (!key_valid(key)) {
-    return {WriteCode::KeyTooLarge, 0};
+    return {WriteCode::KeyTooLarge, 0, {}};
   }
 
   Shard& selected = shard(key);
@@ -378,14 +426,18 @@ StorageEngine::WriteResult StorageEngine::append(std::string_view key, std::stri
   std::string next_value = it == selected.map.end() ? std::string() : it->second.value;
   next_value.append(suffix);
   if (!value_valid(next_value)) {
-    return {WriteCode::ValueTooLarge, 0};
+    return {WriteCode::ValueTooLarge, 0, {}};
   }
   const int64_t next_length = static_cast<int64_t>(next_value.size());
 
   const size_t old_memory = it == selected.map.end() ? 0 : entry_memory(it->first, it->second.value);
   const size_t new_memory = entry_memory(key, next_value);
-  if (new_memory > old_memory && !reserve_memory(new_memory - old_memory)) {
-    return {WriteCode::NoMemory, 0};
+  std::vector<std::string> evicted;
+  Shard* const held[] = {&selected};
+  const std::string_view protected_keys[] = {key};
+  if (new_memory > old_memory &&
+      !reserve_memory(new_memory - old_memory, {held, protected_keys}, evicted)) {
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   try {
@@ -407,13 +459,13 @@ StorageEngine::WriteResult StorageEngine::append(std::string_view key, std::stri
     if (new_memory > old_memory) {
       release_memory(new_memory - old_memory);
     }
-    return {WriteCode::NoMemory, 0};
+    return {WriteCode::NoMemory, 0, std::move(evicted)};
   }
 
   if (old_memory > new_memory) {
     release_memory(old_memory - new_memory);
   }
-  return {WriteCode::Ok, next_length};
+  return {WriteCode::Ok, next_length, std::move(evicted)};
 }
 
 size_t StorageEngine::strlen(std::string_view key) {
@@ -580,6 +632,14 @@ size_t StorageEngine::expired_keys() const {
   return expired_keys_.load(std::memory_order_relaxed);
 }
 
+size_t StorageEngine::evicted_keys() const {
+  return evicted_keys_.load(std::memory_order_relaxed);
+}
+
+EvictionPolicy StorageEngine::eviction_policy() const { return config_.eviction_policy; }
+
+size_t StorageEngine::max_memory_bytes() const { return config_.max_memory_bytes; }
+
 size_t StorageEngine::expires_count() {
   size_t total = 0;
   const TimePoint now = Clock::now();
@@ -663,7 +723,142 @@ size_t StorageEngine::entry_memory(std::string_view key, std::string_view value)
   return kEntryOverhead + key.size() + value.size();
 }
 
-bool StorageEngine::reserve_memory(size_t bytes) {
+bool StorageEngine::reserve_memory(size_t bytes, const EvictionScope& scope,
+                                   std::vector<std::string>& evicted) {
+  if (try_reserve_memory(bytes)) {
+    return true;
+  }
+  if (config_.eviction_policy == EvictionPolicy::NoEviction || bytes > config_.max_memory_bytes) {
+    return false;
+  }
+  const TimePoint now = Clock::now();
+  size_t misses = 0;
+  while (misses < kMaxEvictionMisses) {
+    if (evict_one(scope, now, evicted)) {
+      misses = 0;
+      if (try_reserve_memory(bytes)) {
+        return true;
+      }
+    } else {
+      ++misses;
+      std::this_thread::yield();
+    }
+  }
+  return false;
+}
+
+bool StorageEngine::evict_one(const EvictionScope& scope, TimePoint now,
+                              std::vector<std::string>& evicted) {
+  // Approximate eviction, like Redis: start at a random shard, take the first one that can be
+  // locked right now and has an eligible key, and evict the best of a few sampled keys there.
+  const size_t count = shards_.size();
+  const size_t start = static_cast<size_t>(next_random() % count);
+  for (size_t step = 0; step < count; ++step) {
+    Shard* candidate = shards_[(start + step) % count].get();
+    const bool held =
+        std::find(scope.held.begin(), scope.held.end(), candidate) != scope.held.end();
+    std::unique_lock<std::shared_mutex> lock;
+    if (!held) {
+      lock = std::unique_lock<std::shared_mutex>(candidate->mu, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        continue;
+      }
+    }
+    auto victim = pick_victim_locked(*candidate, scope, now);
+    if (victim == candidate->map.end()) {
+      continue;
+    }
+    if (expired(victim->second, now)) {
+      // Already expired: reclaiming it is expiration, not eviction, and needs no AOF record.
+      erase_entry_locked(*candidate, victim);
+      expired_keys_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      evicted.push_back(victim->first);
+      erase_entry_locked(*candidate, victim);
+      evicted_keys_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
+  return false;
+}
+
+StorageEngine::Map::iterator StorageEngine::pick_victim_locked(Shard& selected,
+                                                                const EvictionScope& scope,
+                                                                TimePoint now) {
+  Map& map = selected.map;
+  if (map.empty()) {
+    return map.end();
+  }
+  const EvictionPolicy policy = config_.eviction_policy;
+  const bool volatile_only = volatile_policy(policy);
+  const bool random_pick =
+      policy == EvictionPolicy::AllKeysRandom || policy == EvictionPolicy::VolatileRandom;
+  const size_t wanted = std::max<size_t>(1, config_.eviction_samples);
+
+  // Random policies keep sampling: a full scan would always pick the first key in map order.
+  const bool exhaustive = !random_pick && map.size() <= kExactEvictionScanKeys;
+  std::string_view best_key;
+  int64_t best_score = 0;
+  bool found = false;
+  bool done = false;
+  size_t sampled = 0;
+
+  // Lower score is a better victim. An expired key always wins.
+  auto consider = [&](const std::string& key, const Entry& entry) {
+    if (volatile_only && !entry.expiry.has_value()) {
+      return;
+    }
+    if (std::find(scope.protected_keys.begin(), scope.protected_keys.end(), key) !=
+        scope.protected_keys.end()) {
+      return;
+    }
+    ++sampled;
+    int64_t score = 0;
+    if (expired(entry, now)) {
+      score = std::numeric_limits<int64_t>::min();
+      done = true;
+    } else if (policy == EvictionPolicy::VolatileTtl) {
+      score = unix_ms(*entry.expiry);
+    } else if (!random_pick) {
+      score = entry.last_access_ms.load(std::memory_order_relaxed);
+    }
+    if (!found || score < best_score) {
+      best_key = key;
+      best_score = score;
+      found = true;
+    }
+    if (random_pick || (!exhaustive && sampled >= wanted)) {
+      done = true;
+    }
+  };
+
+  if (exhaustive) {
+    for (auto it = map.begin(); it != map.end() && !done; ++it) {
+      consider(it->first, it->second);
+    }
+    return found ? map.find(best_key) : map.end();
+  }
+
+  // Sample whole buckets at random; with the default load factor most buckets hold a key.
+  const size_t buckets = map.bucket_count();
+  const size_t max_probes = (wanted * 4) + 16;
+  for (size_t probe = 0; probe < max_probes && !done; ++probe) {
+    const size_t bucket = static_cast<size_t>(next_random() % buckets);
+    for (auto it = map.begin(bucket); it != map.end(bucket) && !done; ++it) {
+      consider(it->first, it->second);
+    }
+  }
+  if (!found) {
+    size_t scanned = 0;
+    for (auto it = map.begin(); it != map.end() && !done && scanned < kMaxEvictionFallbackScan;
+         ++it, ++scanned) {
+      consider(it->first, it->second);
+    }
+  }
+  return found ? map.find(best_key) : map.end();
+}
+
+bool StorageEngine::try_reserve_memory(size_t bytes) {
   if (bytes == 0 || config_.max_memory_bytes == 0) {
     return true;
   }

@@ -7,6 +7,9 @@ max_clients = 10000
 [storage]
 shards = 64
 max_memory = "1gb"
+# noeviction, allkeys-lru, allkeys-random, volatile-lru, volatile-random, volatile-ttl
+eviction_policy = "noeviction"
+eviction_samples = 5
 
 [persistence]
 aof_enabled = true

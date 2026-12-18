@@ -48,7 +48,6 @@ uint64_t Metrics::total_commands_processed() const {
   return total_commands_processed_.load(std::memory_order_relaxed);
 }
 
-uint64_t Metrics::evicted_keys() const { return evicted_keys_.load(std::memory_order_relaxed); }
 
 bool Metrics::aof_last_write_ok() const {
   return aof_last_write_ok_.load(std::memory_order_relaxed);

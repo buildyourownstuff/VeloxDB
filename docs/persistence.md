@@ -31,6 +31,13 @@ the log order matches the order writes were applied even with several workers wr
 keys. Without that, two writers could apply in one order and log in the other, and replay would
 restore a stale value.
 
+## Evictions
+
+When an eviction policy removes keys to make room for a write, the evicted keys are appended as
+`DEL` records before the write's own record (at most 512 keys per `DEL`). Replay therefore rebuilds
+the same keyspace, even with a different memory limit or policy, instead of depending on which
+keys replay-time eviction would pick.
+
 ## Recovery
 
 On startup, VeloxDB replays complete AOF commands. A partially written final command is ignored.

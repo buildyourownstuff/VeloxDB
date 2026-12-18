@@ -8,6 +8,7 @@
 - Parser fuzz target. Done.
 - AOF rewrite and compaction. Done.
 - Snapshot/AOF manifest with offsets. Done.
+- Max-memory eviction policies (LRU, random, TTL). Done.
 - Atomic `MSET`. Done.
 - Shared-lock reads. Done.
 - Prometheus metrics endpoint.

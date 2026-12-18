@@ -64,6 +64,25 @@ void register_command_tests(TestSuite& suite) {
     require_eq(f.exec({"GET", "a"}), std::string("$1\r\n2\r\n"), "last duplicate wins");
   });
 
+  suite.add("commands report eviction policy and evictions", [] {
+    veloxdb::Config config;
+    config.storage.shards = 1;
+    config.storage.max_memory_bytes = 2 * 98;
+    config.storage.eviction_policy = veloxdb::EvictionPolicy::AllKeysRandom;
+    Fixture f(config);
+    require_eq(f.exec({"SET", "a", "1"}), std::string("+OK\r\n"), "SET a");
+    require_eq(f.exec({"SET", "b", "1"}), std::string("+OK\r\n"), "SET b");
+    require_eq(f.exec({"INCR", "c"}), std::string(":1\r\n"), "INCR evicts");
+    require_eq(f.exec({"APPEND", "d", "x"}), std::string(":1\r\n"), "APPEND evicts");
+    require_eq(f.exec({"DBSIZE"}), std::string(":2\r\n"), "two keys fit");
+    const std::string info = f.exec({"INFO"});
+    require(info.find("maxmemory_policy:allkeys-random") != std::string::npos, "INFO policy");
+    require(info.find("evicted_keys:2") != std::string::npos, "INFO evicted count");
+    require_eq(f.exec({"CONFIG", "GET", "storage.eviction_policy"}),
+               std::string("*2\r\n$23\r\nstorage.eviction_policy\r\n$14\r\nallkeys-random\r\n"),
+               "CONFIG GET policy");
+  });
+
   suite.add("commands INCR DECR APPEND STRLEN", [] {
     Fixture f;
     require_eq(f.exec({"INCR", "counter"}), std::string(":1\r\n"), "INCR");
