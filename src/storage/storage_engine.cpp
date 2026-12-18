@@ -6,6 +6,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <utility>
 
 namespace veloxdb {
 namespace {
@@ -106,6 +109,118 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
 
   if (old_memory > new_memory) {
     release_memory(old_memory - new_memory);
+  }
+  return {WriteCode::Ok, 0};
+}
+
+StorageEngine::WriteResult
+StorageEngine::mset(const std::vector<std::pair<std::string_view, std::string_view>>& pairs) {
+  for (const auto& [key, value] : pairs) {
+    if (!key_valid(key)) {
+      return {WriteCode::KeyTooLarge, 0};
+    }
+    if (!value_valid(value)) {
+      return {WriteCode::ValueTooLarge, 0};
+    }
+  }
+
+  struct Write {
+    size_t shard_id;
+    std::string_view key;
+    std::string_view value;
+    size_t order;
+    Entry* existing;
+    size_t old_memory;
+  };
+  std::vector<Write> writes;
+  writes.reserve(pairs.size());
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    const auto& [key, value] = pairs[i];
+    writes.push_back({shard_for_key(key), key, value, i, nullptr, 0});
+  }
+  // Group by shard for ordered locking. A repeated key keeps only its last value, as in Redis.
+  std::sort(writes.begin(), writes.end(), [](const Write& a, const Write& b) {
+    if (a.shard_id != b.shard_id) {
+      return a.shard_id < b.shard_id;
+    }
+    if (a.key != b.key) {
+      return a.key < b.key;
+    }
+    return a.order < b.order;
+  });
+  size_t kept = 0;
+  for (size_t i = 0; i < writes.size(); ++i) {
+    if (i + 1 < writes.size() && writes[i + 1].key == writes[i].key) {
+      continue;
+    }
+    writes[kept++] = writes[i];
+  }
+  writes.resize(kept);
+
+  // Lock every involved shard in index order. Other operations hold at most one shard lock at a
+  // time, so a fixed order is enough to avoid deadlock.
+  std::vector<std::unique_lock<std::shared_mutex>> locks;
+  for (size_t i = 0; i < writes.size(); ++i) {
+    if (i == 0 || writes[i].shard_id != writes[i - 1].shard_id) {
+      locks.emplace_back(shards_[writes[i].shard_id]->mu);
+    }
+  }
+
+  // Entry pointers stay valid until the apply loop: eviction never erases these keys, and an
+  // unordered_map rehash moves no elements.
+  const TimePoint now = Clock::now();
+  size_t old_total = 0;
+  size_t new_total = 0;
+  for (Write& write : writes) {
+    Shard& selected = *shards_[write.shard_id];
+    erase_if_expired_locked(selected, write.key, now);
+    auto it = selected.map.find(write.key);
+    if (it != selected.map.end()) {
+      write.existing = &it->second;
+      write.old_memory = entry_memory(it->first, it->second.value);
+    }
+    old_total += write.old_memory;
+    new_total += entry_memory(write.key, write.value);
+  }
+
+  if (new_total > old_total && !reserve_memory(new_total - old_total)) {
+    return {WriteCode::NoMemory, 0};
+  }
+
+  // Memory is reserved; from here only an allocation failure can stop part-way. If it does, the
+  // keys already written stay written and the accounting is corrected to match them.
+  int64_t applied_delta = 0;
+  try {
+    for (const Write& write : writes) {
+      Shard& selected = *shards_[write.shard_id];
+      const size_t new_memory = entry_memory(write.key, write.value);
+      Entry entry;
+      entry.value = std::string(write.value);
+      touch(entry.last_access_ms, now);
+      if (write.existing == nullptr) {
+        entry.version = 1;
+        selected.map.emplace(std::string(write.key), std::move(entry));
+      } else {
+        entry.version = write.existing->version + 1;
+        *write.existing = std::move(entry);
+      }
+      selected.memory_bytes = selected.memory_bytes - write.old_memory + new_memory;
+      applied_delta += static_cast<int64_t>(new_memory) - static_cast<int64_t>(write.old_memory);
+    }
+  } catch (...) {
+    const int64_t reserved =
+        new_total > old_total ? static_cast<int64_t>(new_total - old_total) : 0;
+    if (applied_delta < reserved) {
+      release_memory(static_cast<size_t>(reserved - applied_delta));
+    } else if (applied_delta > reserved && config_.max_memory_bytes != 0) {
+      used_memory_.fetch_add(static_cast<size_t>(applied_delta - reserved),
+                             std::memory_order_relaxed);
+    }
+    return {WriteCode::NoMemory, 0};
+  }
+
+  if (old_total > new_total) {
+    release_memory(old_total - new_total);
   }
   return {WriteCode::Ok, 0};
 }

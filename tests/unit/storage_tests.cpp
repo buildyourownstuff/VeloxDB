@@ -19,6 +19,8 @@ veloxdb::StorageEngine make_storage(size_t shards = 8, size_t max_memory = 0) {
 } // namespace
 
 void register_storage_tests(TestSuite& suite) {
+  using Code = veloxdb::StorageEngine::WriteCode;
+
   suite.add("storage SET GET overwrite DEL", [] {
     auto storage = make_storage();
     require(storage.set("name", "dev", std::nullopt).code == veloxdb::StorageEngine::WriteCode::Ok,
@@ -112,6 +114,74 @@ void register_storage_tests(TestSuite& suite) {
       thread.join();
     }
     require_eq(*storage.get("hot"), std::string("1999"), "last write wins");
+  });
+
+  suite.add("storage MSET applies all keys or none", [] {
+    // "keep" uses 103 bytes; three more one-byte keys (98 each) would need 397.
+    auto storage = make_storage(8, 350);
+    require(storage.set("keep", "old", std::nullopt).code == Code::Ok, "seed key");
+    const std::vector<std::pair<std::string_view, std::string_view>> too_many{
+        {"keep", "new"}, {"a", "1"}, {"b", "2"}, {"c", "3"}};
+    require(storage.mset(too_many).code == Code::NoMemory, "MSET over limit must fail");
+    require_eq(*storage.get("keep"), std::string("old"), "existing key unchanged");
+    require(!storage.get("a").has_value(), "a not written");
+    require(!storage.get("b").has_value(), "b not written");
+    require_eq(storage.dbsize(), size_t{1}, "no partial keys");
+
+    const std::vector<std::pair<std::string_view, std::string_view>> fits{
+        {"keep", "new"}, {"a", "1"}, {"a", "2"}};
+    require(storage.mset(fits).code == Code::Ok, "MSET within limit");
+    require_eq(*storage.get("keep"), std::string("new"), "overwrite applied");
+    require_eq(*storage.get("a"), std::string("2"), "last duplicate wins");
+    require_eq(storage.dbsize(), size_t{2}, "two keys");
+  });
+
+  suite.add("storage concurrent overlapping MSETs do not deadlock", [] {
+    auto storage = make_storage(8);
+    std::vector<std::string> keys;
+    for (int i = 0; i < 16; ++i) {
+      keys.push_back("m" + std::to_string(i));
+    }
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&storage, &keys, t] {
+        for (int round = 0; round < 500; ++round) {
+          std::vector<std::pair<std::string_view, std::string_view>> pairs;
+          for (size_t i = 0; i < keys.size(); ++i) {
+            // Each thread walks the keys in a different order.
+            const size_t index = (t % 2 == 0) ? i : keys.size() - 1 - i;
+            pairs.emplace_back(keys[index], keys[(index + static_cast<size_t>(t)) % keys.size()]);
+          }
+          (void)storage.mset(pairs);
+          (void)storage.set(keys[static_cast<size_t>(round) % keys.size()], "single", std::nullopt);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    require_eq(storage.dbsize(), size_t{16}, "all MSET keys present");
+  });
+
+  suite.add("storage MSET rejects oversized value before writing", [] {
+    auto storage = make_storage();
+    const std::string big(1024 * 1024 + 1, 'x');
+    const std::vector<std::pair<std::string_view, std::string_view>> pairs{{"a", "1"}, {"b", big}};
+    require(storage.mset(pairs).code == veloxdb::StorageEngine::WriteCode::ValueTooLarge,
+            "oversized value");
+    require(!storage.get("a").has_value(), "first key not written");
+  });
+
+  suite.add("storage MSET clears TTL and keeps accounting", [] {
+    auto storage = make_storage(8, 1024 * 1024);
+    (void)storage.set("ttl", "v", std::chrono::milliseconds(60000));
+    const size_t before = storage.used_memory_estimate();
+    const std::vector<std::pair<std::string_view, std::string_view>> pairs{{"ttl", "w"}};
+    require(storage.mset(pairs).code == veloxdb::StorageEngine::WriteCode::Ok, "MSET");
+    require(storage.ttl("ttl").state == veloxdb::StorageEngine::TtlState::NoExpiry, "TTL cleared");
+    require_eq(storage.used_memory_estimate(), before, "same-size overwrite keeps memory");
+    (void)storage.del("ttl");
+    require_eq(storage.used_memory_estimate(), size_t{0}, "memory released");
   });
 
   suite.add("storage shard routing is stable", [] {

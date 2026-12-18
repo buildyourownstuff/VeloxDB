@@ -46,6 +46,9 @@ public:
 
   WriteResult set(std::string key, std::string value, std::optional<std::chrono::milliseconds> ttl,
                   SetCondition condition = SetCondition::Always);
+  // Sets every pair or none: sizes and memory are checked for all keys before any key changes.
+  // A key given twice takes its last value. Clears existing TTLs like SET.
+  WriteResult mset(const std::vector<std::pair<std::string_view, std::string_view>>& pairs);
   std::optional<std::string> get(std::string_view key);
   size_t del(const std::vector<std::string_view>& keys);
   size_t del(std::string_view key);

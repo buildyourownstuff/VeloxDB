@@ -24,7 +24,6 @@ Not yet production-ready:
 
 - No AUTH, ACLs, TLS, replication, clustering, or background snapshot coordination.
 - Snapshot `SAVE` exists and uses a manifest with AOF offsets, but background snapshotting is planned.
-- `MSET` can partially apply if a later key hits max-memory in the MVP.
 
 ## Build
 

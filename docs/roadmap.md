@@ -8,6 +8,7 @@
 - Parser fuzz target. Done.
 - AOF rewrite and compaction. Done.
 - Snapshot/AOF manifest with offsets. Done.
+- Atomic `MSET`. Done.
 - Shared-lock reads. Done.
 - Prometheus metrics endpoint.
 - Per-command counters and latency histograms.

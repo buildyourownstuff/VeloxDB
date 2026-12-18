@@ -47,6 +47,9 @@ The MVP uses approximate memory accounting and a safe no-eviction policy: writes
 `GET` holds the shard lock in shared mode and refreshes the key's access time atomically, so
 readers of the same shard do not block each other.
 
+`MSET` locks every shard it touches in shard order, checks sizes and memory for all keys, and
+then writes all of them or none.
+
 ## Expiration
 
 Expiration happens in two ways:

@@ -238,12 +238,15 @@ CommandResult mset(CommandContext& ctx, const std::vector<std::string_view>& arg
   if (args.size() < 3 || args.size() % 2 == 0) {
     return wrong_args(args[0]);
   }
-  auto guard = mutation_guard(ctx);
+  std::vector<std::pair<std::string_view, std::string_view>> pairs;
+  pairs.reserve((args.size() - 1) / 2);
   for (size_t i = 1; i < args.size(); i += 2) {
-    const auto result = ctx.storage.set(std::string(args[i]), std::string(args[i + 1]), std::nullopt);
-    if (result.code != StorageEngine::WriteCode::Ok) {
-      return err(storage_write_error(result.code));
-    }
+    pairs.emplace_back(args[i], args[i + 1]);
+  }
+  auto guard = mutation_guard(ctx);
+  const auto result = ctx.storage.mset(pairs);
+  if (result.code != StorageEngine::WriteCode::Ok) {
+    return err(storage_write_error(result.code));
   }
   return persist_or_ok(ctx, copy_args(args));
 }

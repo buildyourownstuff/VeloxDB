@@ -12,9 +12,11 @@ struct Fixture {
   veloxdb::CommandRegistry registry;
   veloxdb::SnapshotStore snapshot;
 
-  Fixture()
-      : storage(config.storage, config.protocol), snapshot(config.persistence.snapshot_path,
-                                                           config.protocol) {
+  Fixture() : Fixture(veloxdb::Config{}) {}
+
+  explicit Fixture(veloxdb::Config cfg)
+      : config(std::move(cfg)), storage(config.storage, config.protocol),
+        snapshot(config.persistence.snapshot_path, config.protocol) {
     veloxdb::register_default_commands(registry);
   }
 
@@ -48,6 +50,18 @@ void register_command_tests(TestSuite& suite) {
     require_eq(f.exec({"MGET", "a", "missing", "b"}),
                std::string("*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n"), "MGET");
     require_eq(f.exec({"DEL", "a", "b"}), std::string(":2\r\n"), "DEL");
+  });
+
+  suite.add("commands MSET is all-or-nothing at max memory", [] {
+    veloxdb::Config config;
+    config.storage.max_memory_bytes = 250;
+    Fixture f(config);
+    require_eq(f.exec({"MSET", "a", "1", "b", "2", "c", "3"}),
+               std::string("-ERR OOM command not allowed when used_memory exceeds maxmemory\r\n"),
+               "MSET over limit");
+    require_eq(f.exec({"DBSIZE"}), std::string(":0\r\n"), "no partial MSET");
+    require_eq(f.exec({"MSET", "a", "1", "a", "2"}), std::string("+OK\r\n"), "MSET duplicate key");
+    require_eq(f.exec({"GET", "a"}), std::string("$1\r\n2\r\n"), "last duplicate wins");
   });
 
   suite.add("commands INCR DECR APPEND STRLEN", [] {
