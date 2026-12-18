@@ -76,12 +76,29 @@ private:
     std::string value;
     std::optional<TimePoint> expiry;
     uint64_t version{0};
-    TimePoint last_access{Clock::now()};
+    // Unix milliseconds of the last read or write. Atomic so reads can refresh it while holding
+    // only the shard's shared lock.
+    std::atomic<int64_t> last_access_ms{0};
+
+    Entry() = default;
+    Entry(const Entry&) = delete;
+    Entry& operator=(const Entry&) = delete;
+    Entry(Entry&& other) noexcept;
+    Entry& operator=(Entry&& other) noexcept;
   };
+
+  // Transparent hashing lets lookups take a std::string_view without allocating a key copy.
+  struct KeyHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view key) const noexcept {
+      return std::hash<std::string_view>{}(key);
+    }
+  };
+  using Map = std::unordered_map<std::string, Entry, KeyHash, std::equal_to<>>;
 
   struct Shard {
     mutable std::shared_mutex mu;
-    std::unordered_map<std::string, Entry> map;
+    Map map;
     size_t memory_bytes{0};
     size_t expire_cursor{0};
   };
@@ -90,8 +107,8 @@ private:
   const Shard& shard(std::string_view key) const;
 
   [[nodiscard]] bool expired(const Entry& entry, TimePoint now) const;
-  bool erase_if_expired_locked(Shard& shard, const std::string& key, TimePoint now);
-  void erase_entry_locked(Shard& shard, std::unordered_map<std::string, Entry>::iterator it);
+  bool erase_if_expired_locked(Shard& shard, std::string_view key, TimePoint now);
+  void erase_entry_locked(Shard& shard, Map::iterator it);
   [[nodiscard]] size_t entry_memory(std::string_view key, std::string_view value) const;
   bool reserve_memory(size_t bytes);
   void release_memory(size_t bytes);

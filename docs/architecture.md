@@ -44,6 +44,9 @@ commands explicitly.
 The MVP uses approximate memory accounting and a safe no-eviction policy: writes fail when
 `storage.max_memory` would be exceeded.
 
+`GET` holds the shard lock in shared mode and refreshes the key's access time atomically, so
+readers of the same shard do not block each other.
+
 ## Expiration
 
 Expiration happens in two ways:

@@ -26,7 +26,24 @@ std::optional<int64_t> parse_integer_value(std::string_view value) {
   return parsed;
 }
 
+void touch(std::atomic<int64_t>& last_access_ms, StorageEngine::TimePoint now) {
+  last_access_ms.store(unix_ms(now), std::memory_order_relaxed);
+}
+
 } // namespace
+
+StorageEngine::Entry::Entry(Entry&& other) noexcept
+    : value(std::move(other.value)), expiry(other.expiry), version(other.version),
+      last_access_ms(other.last_access_ms.load(std::memory_order_relaxed)) {}
+
+StorageEngine::Entry& StorageEngine::Entry::operator=(Entry&& other) noexcept {
+  value = std::move(other.value);
+  expiry = other.expiry;
+  version = other.version;
+  last_access_ms.store(other.last_access_ms.load(std::memory_order_relaxed),
+                       std::memory_order_relaxed);
+  return *this;
+}
 
 StorageEngine::StorageEngine(StorageConfig config, ProtocolConfig limits)
     : config_(config), limits_(limits) {
@@ -70,7 +87,7 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
     Entry entry;
     entry.value = std::move(value);
     entry.expiry = ttl.has_value() ? std::optional<TimePoint>(now + *ttl) : std::nullopt;
-    entry.last_access = now;
+    touch(entry.last_access_ms, now);
     entry.version = exists ? it->second.version + 1 : 1;
 
     if (exists) {
@@ -96,18 +113,22 @@ StorageEngine::WriteResult StorageEngine::set(std::string key, std::string value
 std::optional<std::string> StorageEngine::get(std::string_view key) {
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
+  {
+    std::shared_lock lock(selected.mu);
+    auto it = selected.map.find(key);
+    if (it == selected.map.end()) {
+      return std::nullopt;
+    }
+    if (!expired(it->second, now)) {
+      touch(it->second.last_access_ms, now);
+      return it->second.value;
+    }
+  }
+  // Expired: retake the lock exclusively to erase it. The re-check inside keeps a value written
+  // in between, which is fine: this read is ordered before that write.
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
-  if (it == selected.map.end()) {
-    return std::nullopt;
-  }
-  if (expired(it->second, now)) {
-    erase_entry_locked(selected, it);
-    expired_keys_.fetch_add(1, std::memory_order_relaxed);
-    return std::nullopt;
-  }
-  it->second.last_access = now;
-  return it->second.value;
+  erase_if_expired_locked(selected, key, now);
+  return std::nullopt;
 }
 
 size_t StorageEngine::del(const std::vector<std::string_view>& keys) {
@@ -122,7 +143,7 @@ size_t StorageEngine::del(std::string_view key) {
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it == selected.map.end()) {
     return 0;
   }
@@ -163,7 +184,7 @@ StorageEngine::WriteResult StorageEngine::incr_by(std::string_view key, int64_t 
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it != selected.map.end() && expired(it->second, now)) {
     erase_entry_locked(selected, it);
     expired_keys_.fetch_add(1, std::memory_order_relaxed);
@@ -200,14 +221,14 @@ StorageEngine::WriteResult StorageEngine::incr_by(std::string_view key, int64_t 
     if (it == selected.map.end()) {
       Entry entry;
       entry.value = std::move(next_value);
-      entry.last_access = now;
+      touch(entry.last_access_ms, now);
       entry.version = 1;
       selected.map.emplace(std::string(key), std::move(entry));
       selected.memory_bytes += new_memory;
     } else {
       it->second.value = std::move(next_value);
       it->second.expiry.reset();
-      it->second.last_access = now;
+      touch(it->second.last_access_ms, now);
       ++it->second.version;
       selected.memory_bytes = selected.memory_bytes - old_memory + new_memory;
     }
@@ -232,7 +253,7 @@ StorageEngine::WriteResult StorageEngine::append(std::string_view key, std::stri
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it != selected.map.end() && expired(it->second, now)) {
     erase_entry_locked(selected, it);
     expired_keys_.fetch_add(1, std::memory_order_relaxed);
@@ -256,14 +277,14 @@ StorageEngine::WriteResult StorageEngine::append(std::string_view key, std::stri
     if (it == selected.map.end()) {
       Entry entry;
       entry.value = std::move(next_value);
-      entry.last_access = now;
+      touch(entry.last_access_ms, now);
       entry.version = 1;
       selected.map.emplace(std::string(key), std::move(entry));
       selected.memory_bytes += new_memory;
     } else {
       it->second.value = std::move(next_value);
       it->second.expiry.reset();
-      it->second.last_access = now;
+      touch(it->second.last_access_ms, now);
       ++it->second.version;
       selected.memory_bytes = selected.memory_bytes - old_memory + new_memory;
     }
@@ -296,7 +317,7 @@ bool StorageEngine::expire_at(std::string_view key, TimePoint expire_at_tp) {
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it == selected.map.end()) {
     return false;
   }
@@ -319,7 +340,7 @@ StorageEngine::TtlResult StorageEngine::ttl(std::string_view key) {
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it == selected.map.end()) {
     return {TtlState::Missing, 0};
   }
@@ -340,7 +361,7 @@ bool StorageEngine::persist(std::string_view key) {
   Shard& selected = shard(key);
   const TimePoint now = Clock::now();
   std::unique_lock lock(selected.mu);
-  auto it = selected.map.find(std::string(key));
+  auto it = selected.map.find(key);
   if (it == selected.map.end()) {
     return false;
   }
@@ -403,7 +424,7 @@ size_t StorageEngine::active_expire(size_t sample_per_shard) {
     auto it = selected->map.begin();
     std::advance(
         it,
-        static_cast<std::unordered_map<std::string, Entry>::difference_type>(selected->expire_cursor));
+        static_cast<Map::difference_type>(selected->expire_cursor));
 
     const size_t target = std::min(sample_per_shard, selected->map.size());
     while (!selected->map.empty() && sampled < target) {
@@ -506,7 +527,7 @@ bool StorageEngine::expired(const Entry& entry, TimePoint now) const {
   return entry.expiry.has_value() && *entry.expiry <= now;
 }
 
-bool StorageEngine::erase_if_expired_locked(Shard& selected, const std::string& key, TimePoint now) {
+bool StorageEngine::erase_if_expired_locked(Shard& selected, std::string_view key, TimePoint now) {
   auto it = selected.map.find(key);
   if (it == selected.map.end() || !expired(it->second, now)) {
     return false;
@@ -516,8 +537,7 @@ bool StorageEngine::erase_if_expired_locked(Shard& selected, const std::string& 
   return true;
 }
 
-void StorageEngine::erase_entry_locked(Shard& selected,
-                                       std::unordered_map<std::string, Entry>::iterator it) {
+void StorageEngine::erase_entry_locked(Shard& selected, Map::iterator it) {
   const size_t memory = entry_memory(it->first, it->second.value);
   release_memory(memory);
   selected.memory_bytes -= memory;

@@ -6,10 +6,10 @@
 
 namespace {
 
-veloxdb::StorageEngine make_storage(size_t shards = 8) {
+veloxdb::StorageEngine make_storage(size_t shards = 8, size_t max_memory = 0) {
   veloxdb::StorageConfig storage;
   storage.shards = shards;
-  storage.max_memory_bytes = 0;
+  storage.max_memory_bytes = max_memory;
   veloxdb::ProtocolConfig limits;
   limits.max_key_size = 1024;
   limits.max_value_size = 1024 * 1024;
@@ -80,6 +80,38 @@ void register_storage_tests(TestSuite& suite) {
       thread.join();
     }
     require_eq(storage.dbsize(), size_t{4000}, "concurrent dbsize");
+  });
+
+  suite.add("storage GET of expired key releases memory", [] {
+    auto storage = make_storage(8, 1024 * 1024);
+    (void)storage.set("short", "value", std::chrono::milliseconds(5));
+    require(storage.used_memory_estimate() > 0, "memory accounted");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(!storage.get("short").has_value(), "expired key should be missing");
+    require_eq(storage.used_memory_estimate(), size_t{0}, "expired key memory released");
+    require_eq(storage.expired_keys(), size_t{1}, "expired counter");
+  });
+
+  suite.add("storage concurrent GETs on one hot key", [] {
+    auto storage = make_storage(1);
+    (void)storage.set("hot", "0", std::nullopt);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&storage] {
+        for (int i = 0; i < 2000; ++i) {
+          require(storage.get("hot").has_value(), "hot key readable");
+        }
+      });
+    }
+    threads.emplace_back([&storage] {
+      for (int i = 0; i < 2000; ++i) {
+        (void)storage.set("hot", std::to_string(i), std::nullopt);
+      }
+    });
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    require_eq(*storage.get("hot"), std::string("1999"), "last write wins");
   });
 
   suite.add("storage shard routing is stable", [] {
